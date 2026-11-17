@@ -8,7 +8,7 @@ import { PageHeader } from "@/components/ui/misc";
 import { buttonClasses } from "@/components/ui/button";
 import { FilterBar } from "@/components/pipeline/filter-bar";
 import { WeekView } from "@/components/calendar/week-view";
-import { getAppointmentsInRange, resolveAgentScope } from "@/server/queries/appointments";
+import { getAppointmentsInRange, getSharedCalendarForCaller, resolveAgentScope } from "@/server/queries/appointments";
 import { getAgents, getPeople, nameOf, toOptions } from "@/server/queries/people";
 
 export const metadata: Metadata = { title: "Koledar" };
@@ -22,13 +22,15 @@ export default async function CalendarPage({ searchParams }: PageProps<"/calenda
 
   const scope = resolveAgentScope(profile, param(sp, "agent"));
   const agentId = profile.role === "caller" ? null : scope.kind === "me" ? profile.id : scope.kind === "agent" ? scope.id : null;
-  const [rows, people, agents] = await Promise.all([
-    getAppointmentsInRange(dayBoundsIso(start).start, dayBoundsIso(end).start, agentId),
+  const isCaller = profile.role === "caller";
+  const from = dayBoundsIso(start).start;
+  const to = dayBoundsIso(end).start;
+  // Callers share one calendar: they see everyone's appointments (others' without contact details)
+  const [appointments, people, agents] = await Promise.all([
+    isCaller ? getSharedCalendarForCaller(from, to, profile.id) : getAppointmentsInRange(from, to, agentId),
     getPeople(),
     getAgents(),
   ]);
-  // Callers: the appointments they booked
-  const appointments = profile.role === "caller" ? rows.filter((a) => a.caller_id === profile.id || a.created_by === profile.id) : rows;
 
   return (
     <>
@@ -62,7 +64,11 @@ export default async function CalendarPage({ searchParams }: PageProps<"/calenda
           ]}
         />
       )}
-      <WeekView weekStart={start} appointments={appointments} agentName={(id) => nameOf(people, id)} showAgent={profile.role !== "agent" && !(profile.role === "owner" && scope.kind === "me")} />
+      <WeekView
+        weekStart={start} appointments={appointments} agentName={(id) => nameOf(people, id)} showAgent={profile.role !== "agent" && !(profile.role === "owner" && scope.kind === "me")}
+        foreign={isCaller ? (a) => a.caller_id !== profile.id && a.created_by !== profile.id : undefined}
+      />
+      {isCaller && <p className="mt-3 text-xs text-ink-3">Skupni koledar: vidite termine vseh klicateljic. Termine drugih klicateljic (označeni z imenom) si lahko le ogledate.</p>}
       <p className="mt-3 text-xs text-ink-3">
         Časi so prikazani v časovnem pasu Europe/Ljubljana. Sinhronizacija z Outlook koledarjem je pripravljena v podatkovnem modelu (external_event_id, sync_status).
       </p>

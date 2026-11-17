@@ -22,7 +22,24 @@ function tone(a: AppointmentWithRelations) {
 }
 
 /** Internal CRM week calendar (Europe/Ljubljana). Appointments are DB entities, not UI state. */
-export function WeekView({ weekStart, appointments, agentName, showAgent }: { weekStart: string; appointments: AppointmentWithRelations[]; agentName: (id: string) => string; showAgent: boolean }) {
+/**
+ * `foreign` marks appointments the viewer may only see on the shared calendar
+ * (booked by another caller): shown muted, with who booked it, and not linked.
+ */
+export function WeekView({
+  weekStart,
+  appointments,
+  agentName,
+  showAgent,
+  foreign,
+}: {
+  weekStart: string;
+  appointments: AppointmentWithRelations[];
+  agentName: (id: string) => string;
+  showAgent: boolean;
+  foreign?: (a: AppointmentWithRelations) => boolean;
+}) {
+  const bookedBy = (a: AppointmentWithRelations) => agentName(a.caller_id ?? a.created_by).split(" ")[0];
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
   const today = todayIso();
   const byDay = new Map<string, AppointmentWithRelations[]>(days.map((d) => [d, []]));
@@ -58,21 +75,28 @@ export function WeekView({ weekStart, appointments, agentName, showAgent }: { we
                 const [hh, mm] = time.split(":").map(Number);
                 const top = Math.max(0, (hh - START_HOUR + mm / 60) * HOUR_PX);
                 const height = Math.max(28, (a.duration_minutes / 60) * HOUR_PX - 3);
-                return (
-                  <Link
-                    key={a.id}
-                    href={`/customers/${a.customer_id}`}
-                    style={{ top, height }}
-                    className={cn("absolute inset-x-1 overflow-hidden rounded-md border px-1.5 py-1 text-[11px] leading-tight hover:z-10 hover:shadow-md", tone(a))}
-                    title={`${a.customer.first_name} ${a.customer.last_name} · ${a.location}`}
-                  >
+                const other = foreign?.(a) ?? false;
+                const body = (
+                  <>
                     <p className="font-semibold">
                       {time} {a.result && `· ${RESULT_LABELS[a.result].short}`}
+                      {other && <span className="font-normal text-ink-3"> · {bookedBy(a)}</span>}
                     </p>
                     <p className="truncate text-ink">
                       {a.customer.first_name} {a.customer.last_name}
                     </p>
                     <p className="truncate text-ink-3">{showAgent ? agentName(a.agent_id) : `${a.postal_code ?? ""} ${a.customer.city ?? ""}`}</p>
+                  </>
+                );
+                const cls = cn("absolute inset-x-1 overflow-hidden rounded-md border px-1.5 py-1 text-[11px] leading-tight hover:z-10", tone(a));
+                const title = `${a.customer.first_name} ${a.customer.last_name} · ${a.location}${other ? ` · vpisala ${agentName(a.caller_id ?? a.created_by)}` : ""}`;
+                return other ? (
+                  <div key={a.id} style={{ top, height }} className={cn(cls, "border-dashed opacity-75")} title={title}>
+                    {body}
+                  </div>
+                ) : (
+                  <Link key={a.id} href={`/customers/${a.customer_id}`} style={{ top, height }} className={cn(cls, "hover:shadow-md")} title={title}>
+                    {body}
                   </Link>
                 );
               })}
@@ -92,20 +116,33 @@ export function WeekView({ weekStart, appointments, agentName, showAgent }: { we
               <p className="px-3 py-2 text-xs text-ink-3">Ni terminov</p>
             ) : (
               <ul className="divide-y divide-line">
-                {byDay.get(d)!.map((a) => (
-                  <li key={a.id}>
-                    <Link href={`/customers/${a.customer_id}`} className="flex gap-3 px-3 py-2 text-sm">
+                {byDay.get(d)!.map((a) => {
+                  const other = foreign?.(a) ?? false;
+                  const body = (
+                    <>
                       <span className="w-12 font-medium tabular">{formatTime(a.scheduled_at)}</span>
                       <span className="min-w-0 flex-1 truncate">
                         {a.customer.first_name} {a.customer.last_name}
                         <span className="block text-xs text-ink-3">
                           {a.location}, {a.postal_code} {showAgent && `· ${agentName(a.agent_id)}`}
+                          {other && ` · vpisala ${bookedBy(a)}`}
                         </span>
                       </span>
                       {a.result && <span className="text-xs font-semibold">{a.result}</span>}
-                    </Link>
-                  </li>
-                ))}
+                    </>
+                  );
+                  return (
+                    <li key={a.id}>
+                      {other ? (
+                        <div className="flex gap-3 px-3 py-2 text-sm opacity-70">{body}</div>
+                      ) : (
+                        <Link href={`/customers/${a.customer_id}`} className="flex gap-3 px-3 py-2 text-sm">
+                          {body}
+                        </Link>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

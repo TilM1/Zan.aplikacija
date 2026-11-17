@@ -1,5 +1,6 @@
 import "server-only";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { parseSort } from "@/lib/url";
 
 export const APPOINTMENT_SORTS = ["scheduled_at", "visit_number", "status", "result", "agent_id", "caller_id", "location", "created_at"] as const;
@@ -86,6 +87,35 @@ export async function listAppointments(f: AppointmentFilters) {
   const { data, count, error } = await q;
   if (error) throw error;
   return { rows: (data ?? []) as AppointmentWithRelations[], total: count ?? 0 };
+}
+
+/**
+ * Shared calendar for callers: every active appointment in the range, booked by
+ * any caller. RLS only lets a caller read her own appointments, so this reads
+ * with the service role — and therefore strips everything a shared calendar
+ * does not need from other callers' appointments (customer contacts, address,
+ * notes). Use only for the calendar view.
+ */
+export async function getSharedCalendarForCaller(fromIso: string, toIso: string, callerId: string, limit = 1000) {
+  const { data, error } = await createAdminClient()
+    .from("appointments")
+    .select(APPOINTMENT_SELECT)
+    .gte("scheduled_at", fromIso)
+    .lt("scheduled_at", toIso)
+    .neq("status", "cancelled")
+    .order("scheduled_at")
+    .limit(limit);
+  if (error) throw error;
+  return ((data ?? []) as AppointmentWithRelations[]).map((a) => {
+    if (a.caller_id === callerId || a.created_by === callerId) return a;
+    return {
+      ...a,
+      note: null,
+      result_note: null,
+      cancel_reason: null,
+      customer: { ...a.customer, phone: "", email: null, address: "" },
+    } satisfies AppointmentWithRelations;
+  });
 }
 
 export async function getAppointmentsInRange(fromIso: string, toIso: string, agentId: string | null, limit = 1000) {

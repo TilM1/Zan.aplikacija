@@ -85,6 +85,7 @@ export function setCommands() {
       { command: "novapolica", description: "Nova stranka s podpisano polico" },
       { command: "dodajpolico", description: "Polica za obstoječo stranko" },
       { command: "produkti", description: "Seznam produktov" },
+      { command: "urnik", description: "Moje ure za naslednji teden" },
       { command: "pomoc", description: "Navodila" },
     ],
   });

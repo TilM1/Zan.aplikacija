@@ -8,6 +8,7 @@ Lastnik (Žan) lahko prek Telegrama vpiše kontakt ali prodano polico, ne da bi 
 | `/novapolica` | Nova stranka, ki je že podpisala, in njena polica | Enako kot »Dodaj podpisano stranko« v CRM: stranka, posvet A1, polica in provizije. Zastopnik je lastnik. |
 | `/dodajpolico` | Nova polica za **obstoječo** stranko (najde jo po telefonu) | Nov obisk z rezultatom A1 pri tej stranki, polica in provizije. Zastopnik je lastnik. |
 | `/produkti` | Seznam aktivnih produktov | – |
+| `/urnik` | Ure zastopnika za naslednji teden (lastnik in zastopniki) | Tabela `agent_schedule`, iz nje AI klicateljica ponuja termine. Glej [NIKA.md](NIKA.md). |
 
 ## Kako deluje
 
@@ -48,7 +49,7 @@ Prazen datum police pomeni danes. Opomba je lahko v več vrsticah (mora biti zad
 ## Varnost
 
 - Pot `/api/telegram/webhook` sprejme samo zahteve s skrivnim žetonom (`TELEGRAM_WEBHOOK_SECRET`, Telegram ga pošlje v glavi `X-Telegram-Bot-Api-Secret-Token`).
-- Bot uporabljajo samo Telegram uporabniki iz `TELEGRAM_ALLOWED_USERS`, povezani (prek e-pošte ali ID profila) z **aktivnim lastnikom** v CRM. Vse zapise še enkrat preverijo funkcije `crm_*` v bazi (`crm_require_owner`).
+- Bot uporabljajo samo Telegram uporabniki iz `TELEGRAM_ALLOWED_USERS`, povezani (prek e-pošte ali ID profila) z **aktivnim lastnikom ali zastopnikom** v CRM. Zastopniki lahko uporabljajo samo `/urnik`. Vse zapise še enkrat preverijo funkcije `crm_*` v bazi (`crm_require_owner`).
 - Vsako poslano predlogo zapiše tabela `telegram_submissions` (ena vrstica na sporočilo, stanje `pending → processing → done/failed/cancelled`). Dvojni pritisk na ✅ ali ponovno poslano sporočilo se zato shrani samo enkrat. Brskalnik do te tabele nima dostopa.
 - Brez `TELEGRAM_BOT_TOKEN` in `TELEGRAM_WEBHOOK_SECRET` vrne pot 404 in bot je izklopljen.
 - Bot naj bo v **zasebnem** klepetu. Skupine bot ignorira.

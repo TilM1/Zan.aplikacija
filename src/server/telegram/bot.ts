@@ -18,6 +18,9 @@ import {
   type TelegramInput,
 } from "@/lib/telegram/templates";
 import { buildSalePolicies } from "@/server/sale-policies";
+import { formatRanges, nextWeekStart, parseSchedule, scheduleTemplate, weekDays, WEEKDAY_SHORT, type Range } from "@/lib/schedule";
+import { loadSchedule, saveSchedule } from "@/server/schedule";
+import { todayIso } from "@/lib/dates";
 import { callWorkflow, WorkflowError } from "@/server/workflow";
 import { answerCallback, editMessage, esc, sendMessage, setCommands, type TelegramMessage, type TelegramUpdate } from "./api";
 
@@ -27,14 +30,18 @@ const SUBMISSION_TTL_MS = 24 * 60 * 60 * 1000;
 interface Actor {
   telegramUserId: number;
   profileId: string;
+  role: "owner" | "agent";
 }
+
+type BotCommand = TelegramCommand | "urnik";
+type UrnikPayload = { monday: string; days: Record<string, Range[]>; missing: string[] };
 
 type Submission = {
   id: string;
   chat_id: number;
   telegram_user_id: number;
   actor_id: string;
-  command: TelegramCommand;
+  command: BotCommand;
   payload: Record<string, unknown>;
   status: string;
   created_at: string;
@@ -64,13 +71,32 @@ function allowedLogin(telegramUserId: number): string | null {
   return null;
 }
 
-/** Only an active Owner listed in TELEGRAM_ALLOWED_USERS. The DB functions re-check this. */
+/**
+ * An active Owner or Agent listed in TELEGRAM_ALLOWED_USERS. Agents may only use
+ * /urnik (their own weekly hours); the owner commands re-check the role in the DB.
+ */
 async function resolveActor(telegramUserId: number): Promise<Actor | null> {
   const login = allowedLogin(telegramUserId);
   if (!login) return null;
-  const { data } = await createAdminClient().from("profiles").select("id, email").eq("role", "owner").eq("is_active", true);
-  const owner = (data ?? []).find((p) => p.id === login || p.email.toLowerCase() === login);
-  return owner ? { telegramUserId, profileId: owner.id } : null;
+  const { data } = await createAdminClient().from("profiles").select("id, email, role").in("role", ["owner", "agent"]).eq("is_active", true);
+  const p = (data ?? []).find((x) => x.id === login || x.email.toLowerCase() === login);
+  return p ? { telegramUserId, profileId: p.id, role: p.role as Actor["role"] } : null;
+}
+
+/** Telegram user ids of active agents/owners listed in TELEGRAM_ALLOWED_USERS, by profile id (for reminders). */
+export async function telegramIdsByProfile(): Promise<Map<string, number>> {
+  const pairs = (process.env.TELEGRAM_ALLOWED_USERS ?? "")
+    .split(",")
+    .map((pair) => pair.split(":").map((x) => x.trim()))
+    .filter(([tg, login]) => /^\d+$/.test(tg ?? "") && login);
+  if (!pairs.length) return new Map();
+  const { data } = await createAdminClient().from("profiles").select("id, email").in("role", ["owner", "agent"]).eq("is_active", true);
+  const out = new Map<string, number>();
+  for (const [tg, login] of pairs) {
+    const p = (data ?? []).find((x) => x.id === login || x.email.toLowerCase() === login.toLowerCase());
+    if (p) out.set(p.id, Number(tg));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -84,8 +110,17 @@ const HELP = [
   "/novapolica – nova stranka s podpisano polico",
   "/dodajpolico – nova polica za obstoječo stranko (poišče jo po telefonu)",
   "/produkti – seznam produktov",
+  "/urnik – tvoje ure za naslednji teden (za AI klicateljico)",
   "",
   "Izberi ukaz, tapni predlogo (skopira se), izpolni in pošlji nazaj. Pred shranjevanjem dobiš povzetek in gumb ✅ Shrani.",
+].join("\n");
+
+const AGENT_HELP = [
+  "<b>ZZ CRM · urnik</b>",
+  "",
+  "/urnik – vpiši, kdaj lahko naslednji teden prevzameš termine.",
+  "",
+  "Tapni predlogo (skopira se), za vsak dan vpiši ure, npr. <code>9-13, 15-19</code> ali <code>prost</code>, in pošlji nazaj. Ure pomenijo, kdaj lahko termin <b>začne</b>. Rok: petek.",
 ].join("\n");
 
 function publicOrigin(): string | null {
@@ -100,7 +135,13 @@ function link(path: string, label: string): string {
 
 const line = (label: string, value: unknown) => (value === "" || value === null || value === undefined ? null : `${label}: <b>${esc(value)}</b>`);
 
-function summary(command: TelegramCommand, p: Record<string, unknown>): string {
+function urnikSummary(p: UrnikPayload): string {
+  const rows = weekDays(p.monday).map((d, i) => `${WEEKDAY_SHORT[i]} ${formatDate(d).slice(0, 6)}: <b>${d in p.days ? esc(formatRanges(p.days[d])) : "ni vpisano (9–19)"}</b>`);
+  return [`<b>Urnik za teden od ${esc(formatDate(p.monday))}</b>`, ...rows].join("\n");
+}
+
+function summary(command: BotCommand, p: Record<string, unknown>): string {
+  if (command === "urnik") return urnikSummary(p as unknown as UrnikPayload);
   const rows: (string | null)[] = [`<b>${esc(COMMAND_TITLES[command])}</b>`];
   if (command !== "dodajpolico") {
     const s = p as StrankaPayload;
@@ -145,14 +186,33 @@ export async function handleUpdate(update: TelegramUpdate): Promise<void> {
   }
 
   const text = msg.text.trim();
-  if (text.startsWith("/")) return handleCommand(msg, text);
+  if (text.startsWith("/")) return handleCommand(actor, msg, text);
+  if (/^#urnik\b/i.test(text)) return handleSchedule(actor, msg, text);
+  if (actor.role !== "owner") {
+    await sendMessage(msg.chat.id, AGENT_HELP);
+    return;
+  }
   const parsed = parseTemplate(text);
   if (parsed) return handleTemplate(actor, msg, parsed);
   await sendMessage(msg.chat.id, `Ne razumem sporočila. Začni z ukazom.\n\n${HELP}`);
 }
 
-async function handleCommand(msg: TelegramMessage, text: string) {
+async function handleCommand(actor: Actor, msg: TelegramMessage, text: string) {
   const cmd = text.slice(1).split(/[\s@]/)[0].toLowerCase();
+  if (cmd === "start") await setCommands();
+  if (cmd === "urnik") {
+    const monday = nextWeekStart(todayIso());
+    const saved = (await loadSchedule([actor.profileId], monday, weekDays(monday)[4])).get(actor.profileId);
+    await sendMessage(
+      msg.chat.id,
+      `<b>Urnik za teden od ${esc(formatDate(monday))}</b>\nTapni predlogo, da jo kopiraš, za vsak dan vpiši ure in pošlji:\n\n<pre>${esc(scheduleTemplate(monday, saved ? Object.fromEntries(saved) : {}))}</pre>\nPrimer: <code>9-13, 15-19</code> ali <code>prost</code>. Ure pomenijo, kdaj lahko termin začne (termini so na 9, 11, 13, 15, 17, 19). Do petka lahko urnik kadarkoli popraviš z novim /urnik.`,
+    );
+    return;
+  }
+  if (actor.role !== "owner") {
+    await sendMessage(msg.chat.id, AGENT_HELP);
+    return;
+  }
   if ((TELEGRAM_COMMANDS as string[]).includes(cmd)) {
     const c = cmd as TelegramCommand;
     const hint =
@@ -164,13 +224,66 @@ async function handleCommand(msg: TelegramMessage, text: string) {
     await sendMessage(msg.chat.id, `<b>${esc(COMMAND_TITLES[c])}</b>\nTapni predlogo, da jo kopiraš, izpolni in pošlji:\n\n<pre>${esc(templateFor(c))}</pre>\n${esc(hint)}`);
     return;
   }
-  if (cmd === "start") await setCommands();
   if (cmd === "produkti") {
     const products = await activeProducts();
     await sendMessage(msg.chat.id, `<b>Produkti</b>\n${products.map((p) => `• ${esc(p.name)}`).join("\n") || "Ni aktivnih produktov."}`);
     return;
   }
   await sendMessage(msg.chat.id, HELP);
+}
+
+/** Friday reminder: agents with Telegram who have not entered any hours for next week. Returns how many were reminded. */
+export async function remindMissingSchedules(today: string): Promise<number> {
+  const ids = await telegramIdsByProfile();
+  if (!ids.size) return 0;
+  const monday = nextWeekStart(today);
+  const saved = await loadSchedule([...ids.keys()], monday, weekDays(monday)[4]);
+  let n = 0;
+  for (const [profileId, tg] of ids) {
+    if (saved.get(profileId)?.size) continue;
+    await sendMessage(tg, `⏰ Danes je rok za urnik za teden od ${esc(formatDate(monday))}. Pošlji /urnik in vpiši ure. Brez vpisa AI klicateljica zate ponuja 9–19.`);
+    n++;
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// /urnik: a filled schedule arrives → summary + confirm
+// ---------------------------------------------------------------------------
+
+async function handleSchedule(actor: Actor, msg: TelegramMessage, text: string) {
+  const admin = createAdminClient();
+  const { data: seen } = await admin.from("telegram_submissions").select("id").eq("chat_id", msg.chat.id).eq("message_id", msg.message_id).maybeSingle();
+  if (seen) return;
+  const p = parseSchedule(text, nextWeekStart(todayIso()));
+  if (!p) return;
+  if (p.errors.length) {
+    await sendMessage(msg.chat.id, `❌ Popravi in pošlji znova:\n${p.errors.map((e) => `• ${esc(e)}`).join("\n")}`, { replyTo: msg.message_id });
+    return;
+  }
+  if (weekDays(p.monday)[4] <= todayIso()) {
+    await sendMessage(msg.chat.id, "❌ Ta teden je že mimo. Za naslednji teden pošlji /urnik.", { replyTo: msg.message_id });
+    return;
+  }
+  if (!Object.keys(p.days).length) {
+    await sendMessage(msg.chat.id, "❌ Ni vpisanega nobenega dne. Za vsak dan vpiši ure (npr. 9-13) ali »prost«.", { replyTo: msg.message_id });
+    return;
+  }
+  const payload: UrnikPayload = { monday: p.monday, days: p.days, missing: p.missing };
+  const { data: row, error } = await admin
+    .from("telegram_submissions")
+    .insert({ chat_id: msg.chat.id, message_id: msg.message_id, telegram_user_id: actor.telegramUserId, actor_id: actor.profileId, command: "urnik", payload })
+    .select("id")
+    .single();
+  if (error || !row) {
+    if (error?.code !== "23505") console.error("[telegram] insert urnik failed", error);
+    return;
+  }
+  const warn = p.missing.length ? "\n\n⚠️ Dnevi brez vpisa ostanejo nespremenjeni. Če dan ni vpisan, AI klicateljica zanj ponuja 9–19." : "";
+  await sendMessage(msg.chat.id, `${urnikSummary(payload)}${warn}`, {
+    replyTo: msg.message_id,
+    buttons: [[{ text: "✅ Shrani", callback_data: `ok:${row.id}` }, { text: "❌ Prekliči", callback_data: `no:${row.id}` }]],
+  });
 }
 
 async function activeProducts() {
@@ -381,6 +494,12 @@ async function handleCallback(q: NonNullable<TelegramUpdate["callback_query"]>) 
 }
 
 async function execute(actor: Actor, sub: Submission): Promise<{ text: string; result: Record<string, unknown> }> {
+  if (sub.command === "urnik") {
+    const p = sub.payload as unknown as UrnikPayload;
+    await saveSchedule(actor.profileId, actor.profileId, p.days);
+    return { text: "✅ Urnik je shranjen. AI klicateljica bo ponujala samo te ure.", result: { days: Object.keys(p.days).length } };
+  }
+  if (actor.role !== "owner") throw new WorkflowError("To dejanje lahko izvede samo lastnik.");
   if (sub.command === "novastranka") {
     const s = sub.payload as unknown as StrankaPayload;
     const res = await callWorkflow<{ status: string; lead_id: string; list_id: string; list_name: string }>("crm_add_private_lead", {

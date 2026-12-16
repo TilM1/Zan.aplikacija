@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { addDays, dayBoundsIso, todayIso } from "@/lib/dates";
 import { notifyUsers } from "@/server/notify";
+import { remindMissingSchedules } from "@/server/telegram/bot";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -95,5 +96,14 @@ export async function GET(req: NextRequest) {
       sent += await notifyUsers([p.id], { title: "Dobro jutro – danes", body: lines.join(" · "), url, tag: "daily" });
     }
   }
-  return NextResponse.json({ ok: true, users: people?.length ?? 0, notificationsSent: sent });
+  // Fridays: remind agents on Telegram who have not entered next week's hours (/urnik)
+  let scheduleReminders = 0;
+  if (new Date(`${today}T12:00:00Z`).getUTCDay() === 5) {
+    try {
+      scheduleReminders = await remindMissingSchedules(today);
+    } catch (e) {
+      console.error("[cron] schedule reminders failed", e);
+    }
+  }
+  return NextResponse.json({ ok: true, users: people?.length ?? 0, notificationsSent: sent, scheduleReminders });
 }

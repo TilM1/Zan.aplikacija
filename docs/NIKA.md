@@ -45,3 +45,10 @@ Stranko poišče po telefonu. Če obstaja, ji doda nov termin; če ima že odprt
 ## Urnik prek Telegrama
 
 `/urnik` → bot pošlje predlogo za naslednji teden (predizpolnjeno s shranjenim). Zastopnik za vsak dan vpiše ure, npr. `9-13, 15-19`, ali `prost`, in pošlje nazaj. Ure pomenijo, kdaj lahko termin **začne**. Po potrditvi (✅) se shrani v tabelo `agent_schedule`. Do konca tedna ga lahko kadarkoli popravi. V petek zjutraj bot opomni tiste, ki za naslednji teden še niso vpisali ničesar.
+
+## Urnik iz drugega bota (Klicna centrala)
+
+Bot Klicne centrale lahko urnik vpisuje prek API-ja, z istim ključem `NIKA_API_KEY`. Zastopnika prepozna po e-pošti za prijavo v CRM.
+
+- `GET /api/nika/schedule?email=maks@…` → `{ ok, zastopnik, teden_od, predloga, povzetek[] }`. `predloga` je besedilo, ki ga bot pošlje zastopniku.
+- `POST /api/nika/schedule` `{ "email": "…", "besedilo": "#urnik 21.12.2026\nPon 21.12.: 9-13, 15-19\n…", "shrani": false }` → povzetek ali `napake[]`. Ko zastopnik potrdi, isti klic pošlji s `"shrani": true`.
